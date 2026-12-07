@@ -24,9 +24,8 @@ report is printed); 2 = reuse is missing, the wrong version, or did not run.
 Exit 2 also when a PASS lacks reuse's file counts, or counts fewer files
 than --min-files (anti-vacuity: a verdict over nothing is not a pass), and,
 when reuse runs in this interpreter (no --reuse-cmd), when license-expression
-or boolean.py differs from the version the lock file pins. A non-compliance
-exit also needs the complete pinned plain report with no unexpected stderr;
-a crash or an incomplete/ambiguous exit 1 is exit 2.
+or boolean.py differs from the version the lock file pins. Exit 1 requires a
+complete pinned non-compliance report without read errors or unexpected stderr.
 
 Run: python3 scripts/check_reuse_lint.py [--root DIR] [--reuse-cmd CMD] [--min-files N]
 Install: pip install --require-hashes -r <that lock file>
@@ -100,36 +99,84 @@ VERSION_RE = re.compile(r"\bversion\s+(\d+(?:\.\d+)+)\s*$")
 # total must reach --min-files, or the verdict covers nothing (anti-vacuity).
 SUMMARY_RE = re.compile(r"^\*\s*Files with (copyright|license) information:\s*(\d+)\s*/\s*(\d+)\s*$")
 
-
 NONCOMPLIANT_LINE = (
-    "Unfortunately, your project is not compliant with version "
-    "3.3 of the REUSE Specification :-("
+    "Unfortunately, your project is not compliant with version 3.3 of the REUSE Specification :-("
+)
+# REUSE 6.2.0's project logger emits this warning when the license filename
+# cannot be resolved; the same file is included in its non-compliance report.
+BAD_LICENSE_WARNING = (
+    "reuse.project - WARNING - Could not resolve SPDX License Identifier of "
+    "{path}, resolving to {identifier}. Make sure the "
+    "license is in the license list found at <https://spdx.org/licenses/> or that it starts "
+    "with 'LicenseRef-', and that it has a file extension."
+)
+LICENSE_SUMMARY_FIELDS = (
+    "Bad licenses", "Deprecated licenses", "Licenses without file extension",
+    "Missing licenses", "Unused licenses", "Used licenses",
+    "Read errors", "Invalid SPDX License Expressions",
 )
 
 
-def noncompliance_report(stdout: str, stderr: str) -> bool:
-    """Accept the pinned English plain report, not an arbitrary exit 1.
-
-    The pinned formatter writes a complete summary and recommendations to
-    stdout. Unexpected stderr makes the attempted measurement indeterminate.
-    This is output-protocol checking, not proof of an attacker exploit.
-    """
-    if stderr.strip():
-        return False
-    lines = [line.strip() for line in stdout.splitlines()]
+def noncompliance_report(stdout: str, stderr: str, root: Path) -> bool:
+    """Require a completed pinned plain report, not just an ambiguous exit 1."""
+    lines = stdout.splitlines()
     markers = ("# SUMMARY", NONCOMPLIANT_LINE, "# RECOMMENDATIONS")
-    if any(lines.count(marker) != 1 for marker in markers):
+    if not stdout.endswith("\n\n") or any(lines.count(marker) != 1 for marker in markers):
         return False
     start, verdict, recommendations = (lines.index(marker) for marker in markers)
-    if not start < verdict < recommendations:
+    if not start < verdict < recommendations or any(lines[verdict + 1:recommendations]):
         return False
-    counts = [match for line in lines[start + 1:verdict]
-              if (match := SUMMARY_RE.fullmatch(line))]
-    if len(counts) != 2 or {match.group(1) for match in counts} != {"copyright", "license"}:
+
+    summary = [line for line in lines[start + 1:verdict] if line]
+    if len(summary) != len(LICENSE_SUMMARY_FIELDS) + 2:
         return False
-    populations = {int(match.group(3)) for match in counts}
-    return (len(populations) == 1
-            and all(0 <= int(match.group(2)) <= int(match.group(3)) for match in counts))
+    fields = {}
+    for key, line in zip(LICENSE_SUMMARY_FIELDS, summary):
+        value = line.removeprefix(f"* {key}: ")
+        if value == line or not value.strip():
+            return False
+        fields[key] = value
+    if fields["Read errors"] != "0" or not re.fullmatch(r"[0-9]+", fields["Invalid SPDX License Expressions"]):
+        return False
+    counts = [SUMMARY_RE.fullmatch(line) for line in summary[-2:]]
+    if not all(counts) or {m.group(1) for m in counts} != {"copyright", "license"}:
+        return False
+    if len({m.group(3) for m in counts}) != 1:
+        return False
+    try:
+        if any(int(m.group(2)) > int(m.group(3)) for m in counts):
+            return False
+    except ValueError:  # A malformed count can exceed Python's integer digit limit.
+        return False
+
+    # A filename literally named "0.txt" is also printed as "0" in a
+    # license list. Its corresponding detail section disambiguates that case.
+    details = "\n".join(lines[:start]).rstrip("\n").split("\n\n")
+    expected_fixes = [key[0].lower() + key[1:] for key in LICENSE_SUMMARY_FIELDS
+                      if key != "Used licenses" and (fields[key] != "0" or (
+                          key.endswith("licenses") and f"# {key.upper()}" in details))]
+    if any(m.group(2) != m.group(3) for m in counts):
+        expected_fixes.append("missing copyright/licensing information")
+    fixes = []
+    for line in lines[recommendations + 1:]:
+        if m := re.fullmatch(r"\* Fix ([^:]+): \S.*", line):
+            fixes.append(m.group(1))
+        elif line and not (fixes and line.startswith("  ")):
+            return False
+    if not expected_fixes or fixes != expected_fixes:
+        return False
+
+    if stderr and not stderr.endswith("\n"):
+        return False
+    allowed_stderr = set()
+    if "# BAD LICENSES" in details:
+        bad_detail = details[details.index("# BAD LICENSES") + 1:][:1]
+        for line in "\n".join(bad_detail).splitlines():
+            if line.startswith("* "):
+                path = Path(line[2:])
+                if path.is_relative_to(root / "LICENSES") and ".." not in path.parts:
+                    allowed_stderr.add(BAD_LICENSE_WARNING.format(path=path, identifier=path.stem))
+    return all(not line.strip() or line in allowed_stderr for line in stderr.splitlines())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,11 +243,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print("check_reuse_lint: reuse " + PINNED + " lint PASS; " + "; ".join(s[2:] for s in summary))
         return 0
-    if lint.returncode == 1 and noncompliance_report(lint.stdout, lint.stderr):
-        print(out)
+    if lint.returncode == 1 and noncompliance_report(lint.stdout, lint.stderr, Path(root)):
+        print(lint.stdout, end="")
+        sys.stderr.write(lint.stderr)
         print("check_reuse_lint: reuse lint FAIL (REUSE 3.3 non-compliance, report above)", file=sys.stderr)
         return 1
-    # Any other outcome (a crash, rc 0 without the compliance line) is not a verdict.
+    # Any other outcome (a crash, partial report, unexpected stderr) is not a verdict.
     print(out[-4000:], file=sys.stderr)
     print(f"check_reuse_lint: ERROR: reuse lint returned rc {lint.returncode} without a verdict", file=sys.stderr)
     return 2

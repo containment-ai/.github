@@ -56,11 +56,19 @@ PASS_OUT = ("* Files with copyright information: 5 / 5\n"
 
 # Complete pinned-format synthetic non-compliance; no repository is scanned.
 FAIL_OUT = ("# SUMMARY\n\n"
+            "* Bad licenses: 0\n"
+            "* Deprecated licenses: 0\n"
+            "* Licenses without file extension: 0\n"
+            "* Missing licenses: 0\n"
+            "* Unused licenses: 0\n"
+            "* Used licenses: LicenseRef-Test\n"
+            "* Read errors: 0\n"
+            "* Invalid SPDX License Expressions: 0\n"
             "* Files with copyright information: 0 / 5\n"
             "* Files with license information: 5 / 5\n\n"
             "Unfortunately, your project is not compliant with version "
             "3.3 of the REUSE Specification :-(\n\n\n"
-            "# RECOMMENDATIONS\n\n* Add the missing copyright information.\n")
+            "# RECOMMENDATIONS\n\n* Fix missing copyright/licensing information: Example.\n\n")
 
 
 def isolated_env(home: Path | None = None) -> dict[str, str]:
@@ -83,13 +91,13 @@ class FakeReuse(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp(prefix="fake-reuse-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def fake(self, version_line: str, lint_rc: int = 0, lint_out: str = "") -> str:
+    def fake(self, version_line: str, lint_rc: int = 0, lint_out: str = "", lint_err: str = "") -> str:
         p = self.dir / "fake_reuse.py"
         p.write_text(
             "import sys\n"
             "if '--version' in sys.argv:\n"
             f"    print({version_line!r}); sys.exit(0)\n"
-            f"print({lint_out!r}); sys.exit({lint_rc})\n",
+            f"sys.stdout.write({lint_out!r}); sys.stderr.write({lint_err!r}); sys.exit({lint_rc})\n",
             encoding="utf-8",
         )
         return f"{shlex.quote(sys.executable)} {shlex.quote(str(p))}"
@@ -168,7 +176,10 @@ class FakeReuse(unittest.TestCase):
     def test_incomplete_noncompliance_report_is_not_findings(self) -> None:
         for report in (FAIL_OUT.replace("# SUMMARY", ""),
                        FAIL_OUT.replace("# RECOMMENDATIONS", ""),
-                       FAIL_OUT.replace("* Files with license information: 5 / 5\n", "")):
+                       FAIL_OUT.replace("* Used licenses: LicenseRef-Test\n", ""),
+                       FAIL_OUT.replace("* Files with license information: 5 / 5\n", ""),
+                       FAIL_OUT.replace("* Fix missing copyright/licensing information: Example.\n", ""),
+                       FAIL_OUT.rstrip()):
             with self.subTest(report=report):
                 self.assertEqual(run("--reuse-cmd", self.fake("reuse, version 6.2.0", 1, report)).returncode, 2)
 
@@ -202,6 +213,33 @@ class FakeReuse(unittest.TestCase):
     def test_noncompliance_does_not_apply_the_pass_population_floor(self) -> None:
         r = run("--min-files", "10", "--reuse-cmd", self.fake("reuse, version 6.2.0", 1, FAIL_OUT))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_unexpected_diagnostics_and_read_errors_are_not_findings(self) -> None:
+        for out, err in ((FAIL_OUT, "reuse.project - WARNING - unknown diagnostic\n"),
+                         (FAIL_OUT, "reuse.project - ERROR - could not scan files\n"),
+                         (FAIL_OUT.replace("Read errors: 0", "Read errors: 1"), "")):
+            with self.subTest(err=err, out=out):
+                r = self.gated_reuse("report", self.fake("reuse, version 6.2.0", 1, out, err))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertNotIn("::warning::", r.stdout)
+
+    def test_recognized_warning_needs_corroboration_and_no_other_diagnostics(self) -> None:
+        path = (self.dir / "LICENSES/Not-An-SPDX-Id.txt").resolve()
+        warning = (f"reuse.project - WARNING - Could not resolve SPDX License Identifier of {path}, "
+                   "resolving to Not-An-SPDX-Id. Make sure the license is in the license list found at "
+                   "<https://spdx.org/licenses/> or that it starts with 'LicenseRef-', and that it has a file extension.\n")
+        report = (f"# BAD LICENSES\n\nThe following licenses are not valid SPDX licenses:\n* {path}\n\n"
+                  + FAIL_OUT.replace("Bad licenses: 0", "Bad licenses: Not-An-SPDX-Id")
+                  .replace("* Fix missing copyright/", "* Fix bad licenses: Example.\n* Fix missing copyright/"))
+        cases = [(report, warning, 1), (FAIL_OUT, warning, 2),
+                 (report, warning + "reuse.project - ERROR - could not scan files\n", 2),
+                 (report, warning.replace("Not-An-SPDX-Id.txt", "Unreported.txt"), 2)]
+        for out, err, want in cases:
+            with self.subTest(err=err, want=want):
+                r = run("--root", str(self.dir), "--reuse-cmd", self.fake("reuse, version 6.2.0", 1, out, err))
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertIn("Could not resolve SPDX License Identifier", r.stdout + r.stderr)
+                self.assertEqual("check_reuse_lint: reuse lint FAIL" in r.stderr, want == 1)
 
     # Anti-vacuity (Claude review of #2445 at 5729be15, W1).
     def test_reuse_lint_pass_without_file_counts_exits_2(self) -> None:
