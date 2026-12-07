@@ -653,6 +653,22 @@ class DefaultFormIsNotice(Fixture):
         self.write("src/main.rs", header(ai=NOTICE) + "fn main() {}\n")
         self.assertFinding("H005", "src/main.rs")
 
+    def test_default_keeps_d25_on_license_ref_containing_agpl(self) -> None:
+        expr = "MIT OR LicenseRef-Fixture-AGPL-3.0-only"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        self.assertClean()
+        self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+        self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_treats_case_insensitive_standard_agpl_token_as_agpl(self) -> None:
+        expr = "MIT AND (agpl-1.0-or-later OR LicenseRef-Fixture)"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+        self.assertClean()
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        self.assertFinding("H005", "crates/dual/lib.rs")
+
     def test_default_does_not_print_the_d25_override_note(self) -> None:
         self.write("crates/dual/lib.rs", header(DUAL, ai=NOTICE) + "pub fn f() {}\n")
         r = self.run_checker()
@@ -695,6 +711,14 @@ class ExplicitD25Override(Fixture):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("held to the D25", r.stderr)
         self.assertRegex(r.stderr.strip().splitlines()[-1], r"check_headers: \d+ finding\(s\)")
+
+    def test_license_ref_containing_agpl_is_not_counted_as_an_override(self) -> None:
+        expr = "LicenseRef-Fixture-AGPL-3.0-only"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        r = self.run_checker()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("held to the D25 AI-USE line", r.stdout)
 
     def test_third_party_agpl_file_is_not_counted(self) -> None:
         self.write("REUSE.toml", REUSE + """
