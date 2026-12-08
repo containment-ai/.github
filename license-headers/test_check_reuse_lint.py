@@ -24,12 +24,14 @@ Run: python3 scripts/test_check_reuse_lint.py
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -313,6 +315,180 @@ class RealReuse(unittest.TestCase):
         # on a 16-file repository); the gate's own floor is in run-prepush-gates.sh.
         r = run("--root", str(REPO), "--min-files", "10")
         self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr)
+
+    def dep5_fixture(self, paragraphs: str, files: dict[str, str]) -> Path:
+        header = """\
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Local REUSE test fixture
+
+"""
+        root = self.tree({**files, ".reuse/dep5": header + paragraphs})
+        for key in ("_SUPPRESS_DEP5_WARNING", "PYTHONWARNINGS"):
+            self.env.pop(key, None)
+        return root
+
+    def dep5_tree(self, *, uncovered: bool = False) -> Path:
+        files = {"LICENSES/LicenseRef-Test.txt": "test licence\n", "a.py": "print(1)\n"}
+        if uncovered:
+            files["bare.py"] = "print(2)\n"
+        return self.dep5_fixture("""\
+Files: a.py
+Copyright: 2026 Local test fixture
+License: LicenseRef-Test
+""", files)
+
+    def reuse(self, root: Path, *command: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "reuse", "--root", str(root), *command],
+                              env={**self.env, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "en"},
+                              capture_output=True, text=True)
+
+    def lint_json(self, root: Path, expected: int) -> dict:
+        result = self.reuse(root, "lint", "--json")
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["reuse_tool_version"], "6.2.0")
+        self.assertEqual(report["non_compliant"]["read_errors"], [], result.stderr)
+        return report
+
+    @staticmethod
+    def resolved_metadata(report: dict) -> dict[str, tuple[set[str], set[str]]]:
+        return {
+            file["path"]: ({entry["value"] for entry in file["spdx_expressions"]},
+                           {entry["value"] for entry in file["copyrights"]})
+            for file in report["files"]
+        }
+
+    def convert_dep5(self, root: Path) -> None:
+        r = self.reuse(root, "convert-dep5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((root / "REUSE.toml").is_file())
+        self.assertFalse((root / ".reuse/dep5").exists())
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=self.env)
+
+    def gated(self, root: Path, mode: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPTS / "gate_mode.py"),
+                               "--mode", mode, str(WRAPPER), "--root", str(root)],
+                              env=self.env, capture_output=True, text=True)
+
+    def test_dep5_conversion_preserves_compliance_and_findings(self) -> None:
+        for expected, counts in ((0, "1 / 1"), (1, "1 / 2")):
+            with self.subTest(noncompliant=bool(expected)):
+                root = self.dep5_tree(uncovered=expected == 1)
+                before = self.reuse(root, "lint")
+                self.assertEqual(before.returncode, expected, before.stdout + before.stderr)
+                self.assertIn("PendingDeprecationWarning: '.reuse/dep5' is deprecated", before.stderr)
+                for field in ("copyright", "license"):
+                    self.assertIn(f"* Files with {field} information: {counts}\n", before.stdout)
+                self.assertIn("* Read errors: 0\n", before.stdout)
+                before_metadata = self.resolved_metadata(self.lint_json(root, expected))
+                expected_metadata = {
+                    "a.py": ({"LicenseRef-Test"}, {"SPDX-FileCopyrightText: 2026 Local test fixture"}),
+                }
+                if expected:
+                    expected_metadata["bare.py"] = (set(), set())
+                self.assertEqual(before_metadata, expected_metadata)
+                before_report = self.gated(root, "report")
+                self.assertEqual(before_report.returncode, 2 if expected else 0,
+                                 before_report.stdout + before_report.stderr)
+                self.assertNotIn("::warning::", before_report.stdout)
+                self.convert_dep5(root)
+                after = self.reuse(root, "lint")
+                self.assertEqual(after.returncode, expected, after.stdout + after.stderr)
+                self.assertEqual(after.stderr, "")
+                self.assertEqual(after.stdout, before.stdout)
+                self.assertEqual(self.resolved_metadata(self.lint_json(root, expected)), before_metadata)
+                for mode, rc in (("report", 0), ("enforce", expected)):
+                    r = self.gated(root, mode)
+                    self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                    self.assertEqual("::warning::" in r.stdout, mode == "report" and expected == 1)
+
+    def test_dep5_conversion_can_change_per_file_metadata_while_lint_stays_green(self) -> None:
+        root = self.dep5_fixture("""\
+Files: a?.py
+Copyright: 2025 DEP5 fixture
+License: LicenseRef-Test AND LicenseRef-Other
+""", {
+            "ab.py": "# SPDX-FileCopyrightText: 2026 Header fixture\n"
+                     "# SPDX-License-Identifier: LicenseRef-Test OR LicenseRef-Other\n"
+                     "print(1)\n",
+            "LICENSES/LicenseRef-Test.txt": "test licence\n",
+            "LICENSES/LicenseRef-Other.txt": "other test licence\n",
+        })
+        before = self.lint_json(root, 0)
+        self.convert_dep5(root)
+        after = self.lint_json(root, 0)
+        self.assertEqual(before["summary"], after["summary"])
+        self.assertTrue(after["summary"]["compliant"])
+        self.assertEqual(after["summary"]["files_total"], 1)
+        # DEP5 treats '?' as a wildcard; the generated TOML treats it literally.
+        # The header keeps both identifiers in use even after the AND expression is lost.
+        self.assertEqual(self.resolved_metadata(before), {
+            "ab.py": ({"LicenseRef-Test AND LicenseRef-Other", "LicenseRef-Test OR LicenseRef-Other"},
+                      {"SPDX-FileCopyrightText: 2025 DEP5 fixture", "SPDX-FileCopyrightText: 2026 Header fixture"}),
+        })
+        self.assertEqual(self.resolved_metadata(after), {
+            "ab.py": ({"LicenseRef-Test OR LicenseRef-Other"}, {"SPDX-FileCopyrightText: 2026 Header fixture"}),
+        })
+
+    def test_dep5_conversion_leaves_license_prose_for_separate_review(self) -> None:
+        inline = "Inline synthetic licence text."
+        standalone = "Stand-alone synthetic licence text."
+        root = self.dep5_fixture(f"""\
+Files: a.py
+Copyright: 2026 Local test fixture
+License: LicenseRef-Test
+ {inline}
+
+Files: b.py
+Copyright: 2026 Local test fixture
+License: LicenseRef-Other
+
+License: LicenseRef-Other
+ {standalone}
+""", {
+            "a.py": "print(1)\n",
+            "b.py": "print(2)\n",
+            "LICENSES/LicenseRef-Test.txt": inline + "\n",
+            "LICENSES/LicenseRef-Other.txt": standalone + "\n",
+        })
+        before = self.resolved_metadata(self.lint_json(root, 0))
+        self.assertEqual(before, {
+            "a.py": ({"LicenseRef-Test"}, {"SPDX-FileCopyrightText: 2026 Local test fixture"}),
+            "b.py": ({"LicenseRef-Other"}, {"SPDX-FileCopyrightText: 2026 Local test fixture"}),
+        })
+        self.convert_dep5(root)
+        toml = root / "REUSE.toml"
+        generated = toml.read_text(encoding="utf-8")
+        self.assertNotIn(standalone, generated)
+        self.assertEqual(tomllib.loads(generated)["annotations"][0]["SPDX-License-Identifier"],
+                         "LicenseRef-Test\n " + inline)
+        # This fixture already has exact copies of both texts in LICENSES/.
+        # Restore just the original expression to the generated annotation.
+        toml.write_text(generated.replace(r"\n " + inline, "", 1), encoding="utf-8")
+        self.assertEqual(self.resolved_metadata(self.lint_json(root, 0)), before)
+        self.assertEqual((root / "LICENSES/LicenseRef-Test.txt").read_text(encoding="utf-8"), inline + "\n")
+        self.assertEqual((root / "LICENSES/LicenseRef-Other.txt").read_text(encoding="utf-8"), standalone + "\n")
+
+    def test_dep5_conversion_does_not_downgrade_read_errors(self) -> None:
+        root = self.dep5_tree(uncovered=True)
+        # REUSE reads this existing sidecar instead of a.py. Opening a directory
+        # fails regardless of the process's privileges, unlike chmod-based tests.
+        (root / "a.py.license").mkdir()
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                if migrated:
+                    self.convert_dep5(root)
+                raw = self.reuse(root, "lint")
+                self.assertEqual(raw.returncode, 1, raw.stdout + raw.stderr)
+                self.assertIn("* Read errors: 1\n", raw.stdout)
+                self.assertIn("reuse.report - ERROR - Could not read", raw.stderr)
+                self.assertIn("IsADirectoryError", raw.stderr)
+                self.assertEqual("PendingDeprecationWarning" in raw.stderr, not migrated)
+                for mode in ("report", "enforce"):
+                    r = self.gated(root, mode)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertNotIn("::warning::", r.stdout)
+                    self.assertIn("reuse.report - ERROR - Could not read", r.stderr)
 
 
 if __name__ == "__main__":

@@ -69,3 +69,38 @@ once the tree is clean.
 
 Adding a caller does not make the check required. That is a ruleset change in the
 calling repository.
+
+### Migrating from `.reuse/dep5`
+
+Convert legacy `.reuse/dep5` metadata before adopting this workflow. REUSE 6.2.0
+emits a `PendingDeprecationWarning` on stderr for DEP5. When lint also reports
+non-compliance, the gate treats the run as indeterminate (exit 2) rather than
+as findings (exit 1), so report mode does not downgrade it.
+
+From a clean branch, use the hash-locked REUSE 6.2.0 environment installed in
+step 1. From the repository root, save the output of `python -m reuse lint --json`
+outside the working tree, run `python -m reuse convert-dep5`, and save a second
+JSON report the same way. The converter creates `REUSE.toml` and removes
+`.reuse/dep5`; the two formats cannot coexist.
+
+Before staging, compare the reports by `files[].path`: both must list exactly
+the same expected paths, and each path must have the same sets of
+`spdx_expressions[].value` (full expressions, including `AND` and `OR`) and
+`copyrights[].value`. Ignore order and the `source` and `source_type` labels,
+which can change with the format. A green lint result and identical summary
+counts do not establish parity: a DEP5 glob can match different files once
+converted, even when file headers or `.license` sidecars keep lint green.
+Review the generated path rules and resolve any per-file differences before
+staging. Keep stderr visible: existing findings may give a complete report with
+exit 1, but read errors, failed parses, or incomplete reports block comparison.
+
+Separately account for licence text in stand-alone `License:` paragraphs and
+continuation lines of `License:` fields inside `Files:` paragraphs. The converter
+can omit stand-alone prose or carry inline prose into `SPDX-License-Identifier`,
+which should contain only the original SPDX expression. Verify that the exact
+existing text is retained in the appropriate licence-text or notice file (for
+example `LICENSES/<LicenseRef-…>.txt` for a custom licence), without changing
+the expression, text, or terms. If the mapping is unclear, stop before staging.
+
+Rerun the per-file comparison after any corrections, then run `python -m reuse
+lint`. The migration does not fix unrelated findings.
