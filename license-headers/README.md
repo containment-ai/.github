@@ -77,30 +77,102 @@ emits a `PendingDeprecationWarning` on stderr for DEP5. When lint also reports
 non-compliance, the gate treats the run as indeterminate (exit 2) rather than
 as findings (exit 1), so report mode does not downgrade it.
 
-From a clean branch, use the hash-locked REUSE 6.2.0 environment installed in
-step 1. From the repository root, save the output of `python -m reuse lint --json`
-outside the working tree, run `python -m reuse convert-dep5`, and save a second
-JSON report the same way. The converter creates `REUSE.toml` and removes
-`.reuse/dep5`; the two formats cannot coexist.
+Prepare the migration in an isolated scratch checkout of the calling repository.
+Use a clean shell with no Git repository, worktree or index overrides (such as
+`GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`) or Python import overrides
+(`PYTHONPATH` or `PYTHONHOME`). Set `scratch` to the absolute path of the scratch
+checkout. Before copying inputs, verify that `git -C "$scratch" rev-parse
+--show-toplevel` identifies that distinct checkout, `git -C "$scratch" rev-parse
+HEAD` matches the intended caller base commit, and `git -C "$scratch" status
+--porcelain` is empty. Stop on a mismatch.
 
-Before staging, compare the reports by `files[].path`: both must list exactly
-the same expected paths, and each path must have the same sets of
-`spdx_expressions[].value` (full expressions, including `AND` and `OR`) and
-`copyrights[].value`. Ignore order and the `source` and `source_type` labels,
-which can change with the format. A green lint result and identical summary
-counts do not establish parity: a DEP5 glob can match different files once
-converted, even when file headers or `.license` sidecars keep lint green.
-Review the generated path rules and resolve any per-file differences before
-staging. Keep stderr visible: existing findings may give a complete report with
-exit 1, but read errors, failed parses, or incomplete reports block comparison.
+Create a fresh Python 3.11 virtual environment outside the scratch checkout and
+set `python_bin` to the absolute path of its interpreter. Set
+`shared_tools_checkout` to the absolute path of a separate local checkout at
+the revision the caller will pin in `uses:`. Install the hash-locked tools from
+that checkout while in caller scratch:
 
-Separately account for licence text in stand-alone `License:` paragraphs and
-continuation lines of `License:` fields inside `Files:` paragraphs. The converter
-can omit stand-alone prose or carry inline prose into `SPDX-License-Identifier`,
-which should contain only the original SPDX expression. Verify that the exact
-existing text is retained in the appropriate licence-text or notice file (for
-example `LICENSES/<LicenseRef-…>.txt` for a custom licence), without changing
-the expression, text, or terms. If the mapping is unclear, stop before staging.
+```sh
+"$python_bin" -I -m pip install --require-hashes -r "$shared_tools_checkout/license-headers/requirements-reuse.txt"
+"$python_bin" -I -m reuse --version
+```
 
-Rerun the per-file comparison after any corrections, then run `python -m reuse
-lint`. The migration does not fix unrelated findings.
+Verify that it reports REUSE 6.2.0 and use this interpreter throughout.
+
+Before converting, save a byte-for-byte copy of the caller's actual `.reuse/dep5`
+outside the source and scratch checkouts. Use `cmp` to verify that the backup
+and the scratch checkout's `.reuse/dep5` each match the original. Keep the
+backup until verification is complete. Do this even if the file is ignored or
+untracked; Git may have no copy. Run `"$python_bin" -I -m reuse --root "$scratch"
+lint --json` and save the original report outside the checkout. Confirm it lists
+exactly the expected original covered paths and is not empty; a green result
+for zero files does not validate the input.
+
+Once the original is recoverable and the report verified, check that the output
+path is absent: both `test ! -e "$scratch/REUSE.toml"` and
+`test ! -L "$scratch/REUSE.toml"` must succeed. Then run
+`"$python_bin" -I -m reuse --root "$scratch" convert-dep5`. This creates
+`REUSE.toml` and removes `.reuse/dep5`; the two formats cannot coexist.
+
+Compare the generated metadata with the **whole** original, including the first
+(package header) paragraph, all `Files:` paragraphs, stand-alone `License:`
+paragraphs, and continuation lines of `License:` fields. The converter can omit
+package-level `License`, `Copyright`, and `Comment` fields and stand-alone prose,
+or carry inline prose into `SPDX-License-Identifier`. That field should contain
+only the original SPDX expression. Verify that the original licence, copyright,
+and notice text is retained verbatim in the appropriate licence-text or notice
+files (for example `LICENSES/<LicenseRef-…>.txt` for a custom licence). Stop if
+you cannot account for the original text without changing it or the expression.
+
+Run the same `--root "$scratch" lint --json` command after corrections and save
+its output outside the checkout. Compare by `files[].path`: every original path
+must still have the same sets of `spdx_expressions[].value` (full expressions,
+including `AND` and `OR`) and `copyrights[].value`. Ignore order and the `source`
+and `source_type`
+labels, which can change with the format. Review every added path separately
+(for example an annotated `NOTICE` added to preserve original text): verify its
+intended content and resolved metadata and allow only those expected additions.
+Review the generated rules, since a DEP5 glob can match different files once
+converted even if file headers or `.license` sidecars keep lint green. Keep
+stderr visible: existing findings may give a complete report with exit 1, but
+read errors, failed parses, or incomplete reports block comparison.
+
+Stage only the reviewed migration and inspect `git diff --cached`. Verify the
+exact staged tree in a fresh Git snapshot, not the working tree or `HEAD`.
+For example, from the staging checkout root, set `snapshot` to the absolute
+path of a new empty directory outside the working tree and run:
+
+```sh
+staged_tree=$(git write-tree) &&
+git clone --shared --no-checkout . "$snapshot" &&
+git -C "$snapshot" read-tree "$staged_tree" &&
+git -C "$snapshot" checkout-index --all &&
+test "$(git -C "$snapshot" write-tree)" = "$staged_tree" &&
+git -C "$snapshot" diff --exit-code
+```
+
+Before committing, use `"$python_bin" -I -m reuse --root "$snapshot" lint --json`
+for the report comparison. Repeat the whole-source review against the saved DEP5
+bytes. Compare every approved licence-text and notice file, including each
+expected addition, against its raw blob in the staged tree. Neither per-file
+lint nor checkout bytes prove the match: Git attributes can change line endings
+on checkout. For each repository-relative `path`, set `reviewed_text` to the
+approved copy and `blob_copy` to a new temporary file path outside the checkouts:
+
+```sh
+git -C "$snapshot" cat-file blob "$staged_tree:$path" >"$blob_copy" &&
+cmp "$reviewed_text" "$blob_copy"
+```
+
+Stop if blob extraction or comparison fails.
+
+Run the gates from an empty directory outside the caller, scratch, snapshot,
+and tools checkouts, not from the caller tree. Use `python_bin` and the absolute
+paths to `gate_mode.py` and its tools in the pinned `shared_tools_checkout`.
+Pass `--root "$snapshot"` explicitly to `check_reuse_lint.py` and, if enabled,
+`check_headers.py`. Use the caller's mode and configured options, including any
+baseline comparison. Do not accept an unrun or indeterminate check, or treat
+report-mode findings as a clean verdict.
+Recheck the caller base commit and `git write-tree` before committing; if either
+has changed, verify the new snapshot. The migration does not fix unrelated
+findings.
