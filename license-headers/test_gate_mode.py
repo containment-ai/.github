@@ -114,19 +114,24 @@ class RealCheckHeaders(tch.Fixture):
 
 class RealReuseLint(unittest.TestCase):
     def test_real_non_compliance_is_downgraded_in_report_mode(self) -> None:
-        root = Path(tempfile.mkdtemp(prefix="gate-mode-reuse-"))
-        self.addCleanup(shutil.rmtree, root, True)
-        (root / "LICENSES").mkdir()
-        (root / "LICENSES/LicenseRef-Test.txt").write_text("test licence\n", encoding="utf-8")
-        (root / "a.py").write_text("print(1)\n", encoding="utf-8")  # no licence information
-        self.env = tcrl.isolated_env(root)
-        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, env=self.env)
-        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=self.env)
-        r = gate("enforce", tcrl.WRAPPER, "--root", str(root), env=self.env)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        r = gate("report", tcrl.WRAPPER, "--root", str(root), env=self.env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("::warning::reuse lint", r.stdout)
+        for names, warns in ((("LicenseRef-Test.txt",), False),
+                             (("Draft.txt",), True), (("0.txt",), True), ((" .txt",), True),
+                             (("Draft Copy.txt", "Draft, Copy.txt", "Draft License.txt", "0.txt"), True)):
+            with self.subTest(license_files=names):
+                root = Path(tempfile.mkdtemp(prefix="gate-mode-reuse-"))
+                self.addCleanup(shutil.rmtree, root, True)
+                (root / "LICENSES").mkdir()
+                for name in names:
+                    (root / "LICENSES" / name).write_text("test licence\n", encoding="utf-8")
+                (root / "a.py").write_text("print(1)\n", encoding="utf-8")  # no licence information
+                env = tcrl.isolated_env(root)
+                subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, env=env)
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=env)
+                for mode, code in (("enforce", 1), ("report", 0)):
+                    r = gate(mode, tcrl.WRAPPER, "--root", str(root), env=env)
+                    self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                    self.assertEqual("Could not resolve SPDX License Identifier" in r.stderr, warns)
+                    self.assertEqual("::warning::reuse lint" in r.stdout, mode == "report")
 
 
 if __name__ == "__main__":
