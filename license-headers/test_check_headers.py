@@ -686,6 +686,21 @@ class DefaultFormIsNotice(Fixture):
                 self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
                 self.assertFinding("H005", "crates/dual/lib.rs")
 
+    def test_default_only_treats_agpl_license_operands_as_agpl(self) -> None:
+        cases = (
+            ("MIT WITH AGPL-3.0-only+", AI, NOTICE),
+            ("MIT with AGPL-3.0-only", AI, NOTICE),
+            ("AGPL-3.0-only+ WITH Classpath-exception-2.0", NOTICE, AI),
+            ("MIT WITH AGPL-3.0-only+ OR AGPL-3.0-only", NOTICE, AI),
+        )
+        for expr, accepted, rejected in cases:
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=rejected) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+                self.write("crates/dual/lib.rs", header(expr, ai=accepted) + "pub fn f() {}\n")
+                self.assertClean()
+
     def test_default_does_not_print_the_d25_override_note(self) -> None:
         self.write("crates/dual/lib.rs", header(DUAL, ai=NOTICE) + "pub fn f() {}\n")
         r = self.run_checker()

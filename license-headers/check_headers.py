@@ -109,8 +109,13 @@ _AGPL_ID_RE = re.compile(r"AGPL-(?:1|3)\.0(?:-only|-or-later)?\+?", re.IGNORECAS
 
 
 def is_agpl(expression: str) -> bool:
-    """Does the SPDX expression contain an AGPL license identifier token?"""
-    return any(_AGPL_ID_RE.fullmatch(token) for token in re.split(r"[\s()]+", expression))
+    """Does the expression name AGPL as a license rather than a WITH exception?"""
+    previous = ""
+    for token in re.split(r"[\s()]+", expression):
+        if previous != "WITH" and _AGPL_ID_RE.fullmatch(token):
+            return True
+        previous = token.upper()
+    return False
 
 
 def ai_use_line(expression: str, form: str) -> str:
