@@ -156,9 +156,9 @@ class FakeReuse(unittest.TestCase):
                      "raise RuntimeError('synthetic REUSE crash')\n", encoding="utf-8")
         return f"{shlex.quote(sys.executable)} {shlex.quote(str(p))}"
 
-    def gated_reuse(self, mode: str, cmd: str) -> subprocess.CompletedProcess:
+    def gated_reuse(self, mode: str, cmd: str, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(SCRIPTS / "gate_mode.py"),
-                               "--mode", mode, str(WRAPPER), "--reuse-cmd", cmd],
+                               "--mode", mode, str(WRAPPER), "--reuse-cmd", cmd, *args],
                               capture_output=True, text=True)
 
     def test_child_crash_exit_one_is_not_findings(self) -> None:
@@ -240,6 +240,24 @@ class FakeReuse(unittest.TestCase):
                 self.assertEqual(r.returncode, want, r.stdout + r.stderr)
                 self.assertIn("Could not resolve SPDX License Identifier", r.stdout + r.stderr)
                 self.assertEqual("check_reuse_lint: reuse lint FAIL" in r.stderr, want == 1)
+
+    def test_bad_license_detail_must_agree_with_the_summary(self) -> None:
+        path = self.dir.resolve() / "LICENSES/Draft.txt"
+        warning = (f"reuse.project - WARNING - Could not resolve SPDX License Identifier of {path}, "
+                   "resolving to Draft. Make sure the license is in the license list found at "
+                   "<https://spdx.org/licenses/> or that it starts with 'LicenseRef-', and that it has a file extension.\n")
+        report = (f"# BAD LICENSES\n\nThe following licenses are not valid SPDX licenses:\n* {path}\n\n"
+                  + FAIL_OUT.replace("Bad licenses: 0", "Bad licenses: Draft")
+                  .replace("* Fix missing copyright/", "* Fix bad licenses: Example.\n* Fix missing copyright/"))
+        for summary, report_rc, enforce_rc in (("Draft", 0, 1), ("Other", 2, 2), ("0", 2, 2),
+                                               ("Draft, Other", 2, 2)):
+            out = report.replace("* Bad licenses: Draft\n", f"* Bad licenses: {summary}\n")
+            for mode, want in (("report", report_rc), ("enforce", enforce_rc)):
+                with self.subTest(summary=summary, mode=mode):
+                    r = self.gated_reuse(mode, self.fake("reuse, version 6.2.0", 1, out, warning),
+                                         "--root", str(self.dir))
+                    self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                    self.assertEqual("::warning::reuse lint" in r.stdout, want == 0)
 
     # Anti-vacuity (Claude review of #2445 at 5729be15, W1).
     def test_reuse_lint_pass_without_file_counts_exits_2(self) -> None:

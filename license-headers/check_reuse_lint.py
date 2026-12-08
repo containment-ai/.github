@@ -117,9 +117,33 @@ LICENSE_SUMMARY_FIELDS = (
 )
 
 
+def bad_license_paths(details: list[str], root: Path) -> dict[str, Path] | None:
+    """Get unresolved identifier/path pairs from REUSE's first detail section."""
+    heading = "# BAD LICENSES"
+    if heading not in details:
+        return {}
+    if details[0] != heading or details.count(heading) != 1 or len(details) < 2:
+        return None
+    intro, *entries = details[1].split("\n")
+    if intro != "The following licenses are not valid SPDX licenses:" or not entries:
+        return None
+    paths = {}
+    for entry in entries:
+        if not entry.startswith("* "):
+            return None
+        raw = entry[2:]
+        path = Path(raw)
+        if (str(path) != raw or root / "LICENSES" not in path.parents
+                or ".." in path.parts or path.stem in paths):
+            return None
+        paths[path.stem] = path
+    return paths
+
+
 def noncompliance_report(stdout: str, stderr: str, root: Path) -> bool:
     """Require a completed pinned plain report, not just an ambiguous exit 1."""
-    lines = stdout.splitlines()
+    # REUSE delimits lines with LF; other Unicode separators can be in paths.
+    lines = stdout.split("\n")
     markers = ("# SUMMARY", NONCOMPLIANT_LINE, "# RECOMMENDATIONS")
     if not stdout.endswith("\n\n") or any(lines.count(marker) != 1 for marker in markers):
         return False
@@ -133,7 +157,7 @@ def noncompliance_report(stdout: str, stderr: str, root: Path) -> bool:
     fields = {}
     for key, line in zip(LICENSE_SUMMARY_FIELDS, summary):
         value = line.removeprefix(f"* {key}: ")
-        if value == line or not value.strip():
+        if value == line or not value or (key not in {"Bad licenses", "Unused licenses"} and not value.strip()):
             return False
         fields[key] = value
     if fields["Read errors"] != "0" or not re.fullmatch(r"[0-9]+", fields["Invalid SPDX License Expressions"]):
@@ -149,9 +173,20 @@ def noncompliance_report(stdout: str, stderr: str, root: Path) -> bool:
     except ValueError:  # A malformed count can exceed Python's integer digit limit.
         return False
 
+    details = "\n".join(lines[:start]).rstrip("\n").split("\n\n")
+    bad_paths = bad_license_paths(details, root)
+    if bad_paths is None:
+        return False
+    # Reproduce REUSE's summary rather than splitting on spaces or commas:
+    # unresolved identifiers are file stems and can contain either.
+    if fields["Bad licenses"] != (", ".join(sorted(bad_paths)) or "0"):
+        return False
+    unused = fields["Unused licenses"]
+    if not unused.strip() and unused not in bad_paths:
+        return False
+
     # A filename literally named "0.txt" is also printed as "0" in a
     # license list. Its corresponding detail section disambiguates that case.
-    details = "\n".join(lines[:start]).rstrip("\n").split("\n\n")
     expected_fixes = [key[0].lower() + key[1:] for key in LICENSE_SUMMARY_FIELDS
                       if key != "Used licenses" and (fields[key] != "0" or (
                           key.endswith("licenses") and f"# {key.upper()}" in details))]
@@ -168,15 +203,9 @@ def noncompliance_report(stdout: str, stderr: str, root: Path) -> bool:
 
     if stderr and not stderr.endswith("\n"):
         return False
-    allowed_stderr = set()
-    if "# BAD LICENSES" in details:
-        bad_detail = details[details.index("# BAD LICENSES") + 1:][:1]
-        for line in "\n".join(bad_detail).splitlines():
-            if line.startswith("* "):
-                path = Path(line[2:])
-                if path.is_relative_to(root / "LICENSES") and ".." not in path.parts:
-                    allowed_stderr.add(BAD_LICENSE_WARNING.format(path=path, identifier=path.stem))
-    return all(not line.strip() or line in allowed_stderr for line in stderr.splitlines())
+    allowed_stderr = {BAD_LICENSE_WARNING.format(path=path, identifier=identifier)
+                      for identifier, path in bad_paths.items()}
+    return all(not line.strip() or line in allowed_stderr for line in stderr.split("\n"))
 
 
 def main(argv: list[str] | None = None) -> int:

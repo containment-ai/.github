@@ -114,12 +114,15 @@ class RealCheckHeaders(tch.Fixture):
 
 class RealReuseLint(unittest.TestCase):
     def test_real_non_compliance_is_downgraded_in_report_mode(self) -> None:
-        for name, warns in (("LicenseRef-Test.txt", False), ("Not-An-SPDX-Id.txt", True), ("0.txt", True)):
-            with self.subTest(license_file=name):
+        for names, warns in ((("LicenseRef-Test.txt",), False),
+                             (("Draft.txt",), True), (("0.txt",), True), ((" .txt",), True),
+                             (("Draft Copy.txt", "Draft, Copy.txt", "Draft License.txt", "0.txt"), True)):
+            with self.subTest(license_files=names):
                 root = Path(tempfile.mkdtemp(prefix="gate-mode-reuse-"))
                 self.addCleanup(shutil.rmtree, root, True)
                 (root / "LICENSES").mkdir()
-                (root / "LICENSES" / name).write_text("test licence\n", encoding="utf-8")
+                for name in names:
+                    (root / "LICENSES" / name).write_text("test licence\n", encoding="utf-8")
                 (root / "a.py").write_text("print(1)\n", encoding="utf-8")  # no licence information
                 env = tcrl.isolated_env(root)
                 subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, env=env)
