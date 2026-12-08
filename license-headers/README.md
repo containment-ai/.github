@@ -69,3 +69,19 @@ once the tree is clean.
 
 Adding a caller does not make the check required. That is a ruleset change in the
 calling repository.
+
+### Migrating from `.reuse/dep5`
+
+Convert legacy `.reuse/dep5` metadata before adopting this workflow. REUSE 6.2.0
+emits a `PendingDeprecationWarning` on stderr for DEP5. When lint also reports
+non-compliance, the gate treats the run as indeterminate (exit 2) rather than
+as findings (exit 1), so report mode does not downgrade it.
+
+From a clean branch, run `python -m reuse convert-dep5` with the hash-locked
+REUSE 6.2.0 environment installed in step 1. The command creates `REUSE.toml`
+and removes `.reuse/dep5`; the two formats cannot coexist. Review the generated
+path rules, copyright text, and SPDX expressions against the original metadata
+before staging both changes. Rerun `python -m reuse lint` and check that it sees
+the expected files. Conversion changes the metadata format; it does not fix
+existing findings. Do not suppress stderr: read errors and other unexpected
+diagnostics still need investigation.

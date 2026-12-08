@@ -314,6 +314,85 @@ class RealReuse(unittest.TestCase):
         r = run("--root", str(REPO), "--min-files", "10")
         self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr)
 
+    def dep5_tree(self, *, uncovered: bool = False) -> Path:
+        dep5 = """\
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Local REUSE test fixture
+
+Files: a.py
+Copyright: 2026 Local test fixture
+License: LicenseRef-Test
+"""
+        files = {".reuse/dep5": dep5, "LICENSES/LicenseRef-Test.txt": "test licence\n", "a.py": "print(1)\n"}
+        if uncovered:
+            files["bare.py"] = "print(2)\n"
+        root = self.tree(files)
+        for key in ("_SUPPRESS_DEP5_WARNING", "PYTHONWARNINGS"):
+            self.env.pop(key, None)
+        return root
+
+    def reuse(self, root: Path, command: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "reuse", "--root", str(root), command],
+                              env={**self.env, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "en"},
+                              capture_output=True, text=True)
+
+    def convert_dep5(self, root: Path) -> None:
+        r = self.reuse(root, "convert-dep5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((root / "REUSE.toml").is_file())
+        self.assertFalse((root / ".reuse/dep5").exists())
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=self.env)
+
+    def gated(self, root: Path, mode: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPTS / "gate_mode.py"),
+                               "--mode", mode, str(WRAPPER), "--root", str(root)],
+                              env=self.env, capture_output=True, text=True)
+
+    def test_dep5_conversion_preserves_compliance_and_findings(self) -> None:
+        for expected, counts in ((0, "1 / 1"), (1, "1 / 2")):
+            with self.subTest(noncompliant=bool(expected)):
+                root = self.dep5_tree(uncovered=expected == 1)
+                before = self.reuse(root, "lint")
+                self.assertEqual(before.returncode, expected, before.stdout + before.stderr)
+                self.assertIn("PendingDeprecationWarning: '.reuse/dep5' is deprecated", before.stderr)
+                for field in ("copyright", "license"):
+                    self.assertIn(f"* Files with {field} information: {counts}\n", before.stdout)
+                self.assertIn("* Read errors: 0\n", before.stdout)
+                before_report = self.gated(root, "report")
+                self.assertEqual(before_report.returncode, 2 if expected else 0,
+                                 before_report.stdout + before_report.stderr)
+                self.assertNotIn("::warning::", before_report.stdout)
+                self.convert_dep5(root)
+                after = self.reuse(root, "lint")
+                self.assertEqual(after.returncode, expected, after.stdout + after.stderr)
+                self.assertEqual(after.stderr, "")
+                self.assertEqual(after.stdout, before.stdout)
+                for mode, rc in (("report", 0), ("enforce", expected)):
+                    r = self.gated(root, mode)
+                    self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                    self.assertEqual("::warning::" in r.stdout, mode == "report" and expected == 1)
+
+    def test_dep5_conversion_does_not_downgrade_read_errors(self) -> None:
+        root = self.dep5_tree(uncovered=True)
+        # REUSE reads this existing sidecar instead of a.py. Opening a directory
+        # fails regardless of the process's privileges, unlike chmod-based tests.
+        (root / "a.py.license").mkdir()
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                if migrated:
+                    self.convert_dep5(root)
+                raw = self.reuse(root, "lint")
+                self.assertEqual(raw.returncode, 1, raw.stdout + raw.stderr)
+                self.assertIn("* Read errors: 1\n", raw.stdout)
+                self.assertIn("reuse.report - ERROR - Could not read", raw.stderr)
+                self.assertIn("IsADirectoryError", raw.stderr)
+                self.assertEqual("PendingDeprecationWarning" in raw.stderr, not migrated)
+                for mode in ("report", "enforce"):
+                    r = self.gated(root, mode)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertNotIn("::warning::", r.stdout)
+                    self.assertIn("reuse.report - ERROR - Could not read", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
