@@ -653,6 +653,54 @@ class DefaultFormIsNotice(Fixture):
         self.write("src/main.rs", header(ai=NOTICE) + "fn main() {}\n")
         self.assertFinding("H005", "src/main.rs")
 
+    def test_default_keeps_d25_on_license_ref_containing_agpl(self) -> None:
+        expr = "MIT OR LicenseRef-Fixture-AGPL-3.0-only"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        self.assertClean()
+        self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+        self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_treats_case_insensitive_standard_agpl_token_as_agpl(self) -> None:
+        expr = "MIT AND (agpl-1.0-or-later OR LicenseRef-Fixture)"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+        self.assertClean()
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_treats_agpl_tokens_with_a_single_plus_as_agpl(self) -> None:
+        for token in ("AGPL-3.0+", "AGPL-3.0-only+", "agpl-3.0-or-later+"):
+            with self.subTest(token=token):
+                expr = f"(MIT AND {token}) OR LicenseRef-Fixture"
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+                self.assertClean()
+                self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_does_not_match_partial_agpl_tokens(self) -> None:
+        for expr in ("LicenseRef-Fixture-AGPL-3.0-only+", "AGPL-3.0-only++"):
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_only_treats_agpl_license_operands_as_agpl(self) -> None:
+        cases = (
+            ("MIT WITH AGPL-3.0-only+", AI, NOTICE),
+            ("MIT with AGPL-3.0-only", AI, NOTICE),
+            ("AGPL-3.0-only+ WITH Classpath-exception-2.0", NOTICE, AI),
+            ("MIT WITH AGPL-3.0-only+ OR AGPL-3.0-only", NOTICE, AI),
+        )
+        for expr, accepted, rejected in cases:
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=rejected) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+                self.write("crates/dual/lib.rs", header(expr, ai=accepted) + "pub fn f() {}\n")
+                self.assertClean()
+
     def test_default_does_not_print_the_d25_override_note(self) -> None:
         self.write("crates/dual/lib.rs", header(DUAL, ai=NOTICE) + "pub fn f() {}\n")
         r = self.run_checker()
@@ -687,6 +735,18 @@ class ExplicitD25Override(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("check_headers: 2 AGPL-licensed file(s) held to the D25 AI-USE line", r.stdout)
 
+    def test_explicit_d25_counts_agpl_with_plus_but_not_custom_license(self) -> None:
+        for expr, counted in (("AGPL-3.0-only+", True), ("LicenseRef-Fixture-AGPL-3.0-only", False)):
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+                r = self.run_checker()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if counted:
+                    self.assertIn("check_headers: 1 AGPL-licensed file(s) held to the D25 AI-USE line", r.stdout)
+                else:
+                    self.assertNotIn("held to the D25 AI-USE line", r.stdout)
+
     def test_explicit_d25_override_note_is_not_on_stderr(self) -> None:
         # gate_mode.py reads the LAST stderr line as the findings verdict; the
         # informational note must not displace it.
@@ -695,6 +755,14 @@ class ExplicitD25Override(Fixture):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("held to the D25", r.stderr)
         self.assertRegex(r.stderr.strip().splitlines()[-1], r"check_headers: \d+ finding\(s\)")
+
+    def test_license_ref_containing_agpl_is_not_counted_as_an_override(self) -> None:
+        expr = "LicenseRef-Fixture-AGPL-3.0-only"
+        self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+        self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+        r = self.run_checker()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("held to the D25 AI-USE line", r.stdout)
 
     def test_third_party_agpl_file_is_not_counted(self) -> None:
         self.write("REUSE.toml", REUSE + """
