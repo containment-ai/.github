@@ -102,9 +102,10 @@ WINDOW = 40  # lines read per file; matches the D25 counter and HEADER-SPEC plac
 AI_USE_D25 = "AI-USE: see AI-POLICY.md — no AI training, no AI-assisted rewrite/reimplementation"
 AI_USE_NOTICE = "AI-USE: see AI-POLICY.md — notice to AI agents; does not restrict rights granted by the AGPL"
 AGPL_AI_USE_DEFAULT = "notice"
-# SPDX lists AGPL 1.0 and 3.0, including the deprecated bare identifiers
-# and their `+` spellings. A custom LicenseRef containing one is not AGPL.
-_AGPL_ID_RE = re.compile(r"AGPL-(?:1|3)\.0(?:-only|-or-later|\+)?", re.IGNORECASE | re.ASCII)
+# Match the AGPL 1.0 and 3.0 identifiers, including deprecated bare forms.
+# Pinned REUSE lint also accepts one trailing `+` on these tokens.
+# A custom LicenseRef containing one is not AGPL.
+_AGPL_ID_RE = re.compile(r"AGPL-(?:1|3)\.0(?:-only|-or-later)?\+?", re.IGNORECASE | re.ASCII)
 
 
 def is_agpl(expression: str) -> bool:

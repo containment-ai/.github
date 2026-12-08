@@ -669,6 +669,23 @@ class DefaultFormIsNotice(Fixture):
         self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
         self.assertFinding("H005", "crates/dual/lib.rs")
 
+    def test_default_treats_agpl_tokens_with_a_single_plus_as_agpl(self) -> None:
+        for token in ("AGPL-3.0+", "AGPL-3.0-only+", "agpl-3.0-or-later+"):
+            with self.subTest(token=token):
+                expr = f"(MIT AND {token}) OR LicenseRef-Fixture"
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+                self.assertClean()
+                self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+
+    def test_default_does_not_match_partial_agpl_tokens(self) -> None:
+        for expr in ("LicenseRef-Fixture-AGPL-3.0-only+", "AGPL-3.0-only++"):
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr, ai=NOTICE) + "pub fn f() {}\n")
+                self.assertFinding("H005", "crates/dual/lib.rs")
+
     def test_default_does_not_print_the_d25_override_note(self) -> None:
         self.write("crates/dual/lib.rs", header(DUAL, ai=NOTICE) + "pub fn f() {}\n")
         r = self.run_checker()
@@ -702,6 +719,18 @@ class ExplicitD25Override(Fixture):
         r = self.run_checker()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("check_headers: 2 AGPL-licensed file(s) held to the D25 AI-USE line", r.stdout)
+
+    def test_explicit_d25_counts_agpl_with_plus_but_not_custom_license(self) -> None:
+        for expr, counted in (("AGPL-3.0-only+", True), ("LicenseRef-Fixture-AGPL-3.0-only", False)):
+            with self.subTest(expr=expr):
+                self.write("REUSE.toml", REUSE.replace(DUAL, expr))
+                self.write("crates/dual/lib.rs", header(expr) + "pub fn f() {}\n")
+                r = self.run_checker()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if counted:
+                    self.assertIn("check_headers: 1 AGPL-licensed file(s) held to the D25 AI-USE line", r.stdout)
+                else:
+                    self.assertNotIn("held to the D25 AI-USE line", r.stdout)
 
     def test_explicit_d25_override_note_is_not_on_stderr(self) -> None:
         # gate_mode.py reads the LAST stderr line as the findings verdict; the
